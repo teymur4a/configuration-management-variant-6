@@ -1,0 +1,10 @@
+{
+  Network service configuration.
+  This comment is ignored by the parser.
+}
+def PORT := 8080;
+(list
+  [[network-service]]
+  $PORT$
+  (list 1 2 3)
+)

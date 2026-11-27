@@ -1,0 +1,6 @@
+def BASE := 120;
+(list
+  [[warehouse]]
+  $BASE 30 +$
+  (list [[north]] [[south]] [[west]])
+)
