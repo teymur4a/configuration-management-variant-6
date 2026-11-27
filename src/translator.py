@@ -150,7 +150,7 @@ def _evaluate_expression(parts: list[Any], constants: dict[str, Any]) -> Any:
             else:
                 # print() is an identity function in the translator: its
                 # result remains part of the expression and JSON document.
-                stack.append(argument)
+                stack.append(str(argument))
         else:
             stack.append(part)
 
