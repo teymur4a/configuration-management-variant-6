@@ -1,0 +1,7 @@
+def SIDE := 9;
+(list
+  [[geometry]]
+  $SIDE SIDE *$
+  $81 sqrt()$
+  $42 print()$
+)
