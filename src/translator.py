@@ -8,7 +8,7 @@ Compile-time definitions are available to later expressions and values.
 from __future__ import annotations
 
 import math
-import re
+import operator
 from dataclasses import dataclass
 from typing import Any
 
@@ -51,6 +51,16 @@ COMMENT: /\{[\s\S]*?\}/
 
 _parser = Lark(GRAMMAR, parser="lalr", lexer="contextual")
 
+BINARY_OPERANDS = 2
+UNARY_OPERANDS = 1
+STRING_DELIMITER_LEN = 2
+
+_OPERATIONS = {
+    "+": operator.add,
+    "-": operator.sub,
+    "*": operator.mul,
+}
+
 
 class TranslationError(Exception):
     """Raised for syntax and semantic errors in the source language."""
@@ -78,7 +88,7 @@ class BuildTree(Transformer):
 
     def string(self, token):
         raw = str(token)
-        return raw[2:-2]
+        return raw[STRING_DELIMITER_LEN:-STRING_DELIMITER_LEN]
 
     def variable(self, token):
         return Variable(str(token))
@@ -111,46 +121,65 @@ class BuildTree(Transformer):
         return list(items)
 
 
+def _is_number(value: Any) -> bool:
+    """Return True if the value is an int or a float."""
+    return isinstance(value, (int, float))
+
+
+def _apply_variable(
+    part: Variable, stack: list[Any], constants: dict[str, Any]
+) -> None:
+    """Push the value of a named constant onto the stack."""
+    if part.name not in constants:
+        raise TranslationError(
+            f"Неизвестная константа {part.name!r} в выражении."
+        )
+    stack.append(constants[part.name])
+
+
+def _apply_operator(part: Operator, stack: list[Any]) -> None:
+    """Apply a binary arithmetic operator to the two top stack values."""
+    if len(stack) < BINARY_OPERANDS:
+        raise TranslationError(
+            f"Недостаточно операндов для операции {part.name!r}."
+        )
+    right = stack.pop()
+    left = stack.pop()
+    if not (_is_number(left) and _is_number(right)):
+        raise TranslationError("Арифметические операции требуют числа.")
+    stack.append(_OPERATIONS[part.name](left, right))
+
+
+def _apply_function(part: Function, stack: list[Any]) -> None:
+    """Apply sqrt() or print() to the top stack value.
+
+    print() is an identity function in the translator: its result
+    remains part of the expression and of the JSON document.
+    """
+    if len(stack) < UNARY_OPERANDS:
+        raise TranslationError(
+            f"Для функции {part.name}() отсутствует аргумент."
+        )
+    argument = stack.pop()
+    if part.name == "sqrt":
+        if not _is_number(argument) or argument < 0:
+            raise TranslationError(
+                "sqrt() требует неотрицательное число."
+            )
+        argument = math.sqrt(argument)
+    stack.append(argument)
+
+
 def _evaluate_expression(parts: list[Any], constants: dict[str, Any]) -> Any:
+    """Evaluate a postfix expression and return its single result."""
     stack: list[Any] = []
     for part in parts:
         if isinstance(part, Variable):
-            if part.name not in constants:
-                raise TranslationError(
-                    f"Неизвестная константа {part.name!r} в выражении."
-                )
-            stack.append(constants[part.name])
+            _apply_variable(part, stack, constants)
         elif isinstance(part, Operator):
-            if len(stack) < 2:
-                raise TranslationError(
-                    f"Недостаточно операндов для операции {part.name!r}."
-                )
-            right = stack.pop()
-            left = stack.pop()
-            if not isinstance(left, (int, float)) or not isinstance(
-                right, (int, float)
-            ):
-                raise TranslationError("Арифметические операции требуют числа.")
-            if part.name == "+":
-                stack.append(left + right)
-            elif part.name == "-":
-                stack.append(left - right)
-            else:
-                stack.append(left * right)
+            _apply_operator(part, stack)
         elif isinstance(part, Function):
-            if not stack:
-                raise TranslationError(
-                    f"Для функции {part.name}() отсутствует аргумент."
-                )
-            argument = stack.pop()
-            if part.name == "sqrt":
-                if not isinstance(argument, (int, float)) or argument < 0:
-                    raise TranslationError("sqrt() требует неотрицательное число.")
-                stack.append(math.sqrt(argument))
-            else:
-                # print() is an identity function in the translator: its
-                # result remains part of the expression and JSON document.
-                stack.append(str(argument))
+            _apply_function(part, stack)
         else:
             stack.append(part)
 
@@ -162,6 +191,7 @@ def _evaluate_expression(parts: list[Any], constants: dict[str, Any]) -> Any:
 
 
 def _resolve(value: Any, constants: dict[str, Any]) -> Any:
+    """Recursively evaluate expressions inside a parsed value."""
     if isinstance(value, tuple) and value and value[0] == "expression":
         return _evaluate_expression(value[1], constants)
     if isinstance(value, list):
@@ -169,33 +199,45 @@ def _resolve(value: Any, constants: dict[str, Any]) -> Any:
     return value
 
 
-def translate(source: str) -> Any:
-    """Parse source text and return its JSON-compatible Python value."""
+def _parse(source: str) -> list[Any]:
+    """Parse source text into a list of top-level items."""
     try:
         tree = _parser.parse(source)
-        items = BuildTree().transform(tree)
+        return BuildTree().transform(tree)
     except UnexpectedInput as exc:
         context = exc.get_context(source, span=35)
         raise TranslationError(
             f"Синтаксическая ошибка около строки {exc.line}, "
             f"столбца {exc.column}:\n{context}"
         ) from exc
+    except TranslationError:
+        raise
     except Exception as exc:
-        if isinstance(exc, TranslationError):
-            raise
-        raise TranslationError(f"Не удалось разобрать входной текст: {exc}") from exc
+        raise TranslationError(
+            f"Не удалось разобрать входной текст: {exc}"
+        ) from exc
 
+
+def _collect_values(items: list[Any]) -> list[Any]:
+    """Register constant definitions and return the resolved root values."""
     constants: dict[str, Any] = {}
     output_values: list[Any] = []
     for item in items:
         if isinstance(item, tuple) and item and item[0] == "definition":
             _, name, value = item
             if name in constants:
-                raise TranslationError(f"Константа {name!r} объявлена повторно.")
+                raise TranslationError(
+                    f"Константа {name!r} объявлена повторно."
+                )
             constants[name] = _resolve(value, constants)
         else:
             output_values.append(_resolve(item, constants))
+    return output_values
 
+
+def translate(source: str) -> Any:
+    """Parse source text and return its JSON-compatible Python value."""
+    output_values = _collect_values(_parse(source))
     if not output_values:
         raise TranslationError("Входной текст не содержит значения для JSON.")
     if len(output_values) == 1:
